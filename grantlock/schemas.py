@@ -193,7 +193,7 @@ _DEFS: dict[str, Any] = {
 
 INVENTORY_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "urn:grantlock:schema:inventory:1.0",
+    "$id": "https://example.invalid/grantlock/schema/inventory/1.0",
     "type": "object",
     "additionalProperties": False,
     "required": ["schema_version", "document", "generator", "entries", "warnings"],
@@ -209,7 +209,7 @@ INVENTORY_SCHEMA: dict[str, Any] = {
 
 LOCK_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "urn:grantlock:schema:lock:1.0",
+    "$id": "https://example.invalid/grantlock/schema/lock/1.0",
     "type": "object",
     "additionalProperties": False,
     "required": ["schema_version", "document", "generator", "entries"],
@@ -299,7 +299,7 @@ _DRIFT = {
 
 FINDINGS_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "urn:grantlock:schema:findings:1.0",
+    "$id": "https://example.invalid/grantlock/schema/findings/1.0",
     "type": "object",
     "additionalProperties": False,
     "required": ["schema_version", "document", "generator", "summary", "findings", "drift"],
@@ -340,7 +340,7 @@ _SEV_PAIR = {
 
 POLICY_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "urn:grantlock:schema:policy:1.0",
+    "$id": "https://example.invalid/grantlock/schema/policy/1.0",
     "type": "object",
     "additionalProperties": False,
     "required": ["schema_version", "document"],
@@ -374,7 +374,7 @@ _CONTROL = {
 
 EVIDENCE_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "urn:grantlock:schema:evidence:1.0",
+    "$id": "https://example.invalid/grantlock/schema/evidence/1.0",
     "type": "object",
     "additionalProperties": False,
     "required": ["schema_version", "document", "generator", "disclaimer", "inputs", "inventory_summary",

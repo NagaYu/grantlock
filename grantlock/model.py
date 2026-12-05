@@ -556,11 +556,22 @@ FORMAT_TYPE = {
 # --------------------------------------------------------------------------
 # GitHub Actions permission normalization.
 # --------------------------------------------------------------------------
+# surfaces@2026-12: the `permissions:` keys of the GitHub docs (workflow syntax), D-054.
 GHA_SCOPES = [
-    "actions", "checks", "contents", "deployments", "discussions", "id-token", "issues",
-    "packages", "pages", "pull-requests", "repository-projects", "security-events", "statuses",
+    "actions", "artifact-metadata", "attestations", "checks", "code-quality", "contents",
+    "copilot-requests", "deployments", "discussions", "id-token", "issues", "packages", "pages",
+    "pull-requests", "security-events", "statuses", "vulnerability-alerts",
 ]
 GHA_LEVELS = {"none": 0, "read": 1, "write": 2}
+# Levels (other than none) each key accepts. Used only to expand `read-all`/`write-all`;
+# an explicit `permissions:` mapping is recorded by key name as written (D-054).
+GHA_SCOPE_LEVELS: dict[str, tuple[str, ...]] = {
+    s: ("read", "write") for s in GHA_SCOPES
+} | {
+    "copilot-requests": ("write",),
+    "id-token": ("write",),
+    "vulnerability-alerts": ("read",),
+}
 
 
 def expand_scopes(scopes: Iterable[str]) -> set[str]:

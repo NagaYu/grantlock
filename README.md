@@ -18,6 +18,43 @@ credentials, the compute that uses them).
 > sealed, independently written benchmark (GATE 2) **has not been passed**; the full gate history is
 > below. Not published on PyPI. See [License](#license).
 
+## Changes in v0.2.0
+
+v0.2.0 is v1 (`f454046`) plus three changes to `grantlock/` and the tests that cover them. The
+corpora, the specification and the scoring harness are unchanged.
+
+- **E-1: GitHub Actions `permissions:` keys.** The key table now holds the 17 keys in GitHub's
+  workflow syntax documentation as of 2026-12-05 (`surfaces@2026-12`). It adds `artifact-metadata`,
+  `attestations`, `code-quality`, `copilot-requests` and `vulnerability-alerts`, and drops
+  `repository-projects`. `read-all` / `write-all` expand only to the levels each key accepts
+  (`id-token` and `copilot-requests` are write-only, `vulnerability-alerts` is read-only), so
+  `read-all` expands to 15 scopes and `write-all` to 17. An explicit `permissions:` mapping is
+  recorded by key name as written, as before. `SPEC.md` is not changed by this release and still
+  lists v1's 13 keys. If your `grantlock.json` was written by v1 and records a `read-all` /
+  `write-all` expansion, `check` reports the new keys as G2: re-run `grantlock lock` and review the
+  diff.
+- **E-2: version 0.2.0.** `grantlock.__version__` and the package version move from 0.1.0 to
+  0.2.0, so `generator.version` in every output reads `0.2.0`. Lockfiles written by 0.1.0 remain
+  readable (only `schema_version` is checked).
+- **E-3: schema `$id`.** The `$id` of the five JSON Schemas changes from
+  `urn:grantlock:schema:<type>:1.0` to `https://example.invalid/grantlock/schema/<type>/1.0`
+  (`example.invalid` is a reserved name; every `$ref` resolves inside the schema and nothing is
+  fetched). This also fixes a v1 bug: v1 declares `jsonschema>=4.17`, but with jsonschema 4.17.x
+  installed its nested `$defs` references do not resolve (`RefResolutionError: unknown url type:
+  ''`). `scan`, `lock`, `check` and `evidence` validate their documents against these schemas, so
+  v1 can fail in such an environment. jsonschema 4.17.3 was confirmed to fail and 4.25.1 to work.
+
+How the changes were checked: the full test suite (399 tests) passes with jsonschema 4.25.1 and
+with 4.17.3. Re-scoring the disclosed corpora (dev, dev-ext, holdouts v1 and v2) reproduces the
+counts recorded after fix round 2. The only output differences are the scope lists of `read-all` /
+`write-all` entries and of the G2 findings on them (their scopes and message text). E-3 changes no
+output: JSON output is byte-identical before and after it, and between jsonschema 4.25.1 and
+4.17.3.
+
+**This does not change the gate record. GATE 2 is still FAIL.** The re-scoring above is a
+regression check on corpora that have already been seen, not a gate result; passing GATE 2 still
+requires a new sealed holdout. The gate history below is unchanged.
+
 ## What is recorded — and what never is
 
 The lockfile, findings, SARIF and evidence pack contain only variable / secret names, providers, the

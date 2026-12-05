@@ -27,9 +27,9 @@ def test_normalize_missing_is_implicit_default():
 
 def test_normalize_read_all_write_all_expand_all_scopes():
     s, src, known = normalize_permissions("read-all")
-    assert src == "read-all" and known and len(s) == 13 and all(x.endswith(":read") for x in s)
+    assert src == "read-all" and known and len(s) == 15 and all(x.endswith(":read") for x in s)
     s, src, known = normalize_permissions("write-all")
-    assert src == "write-all" and len(s) == 13 and "id-token:write" in s
+    assert src == "write-all" and len(s) == 17 and "id-token:write" in s
 
 
 def test_normalize_dict_drops_none_and_sorts():

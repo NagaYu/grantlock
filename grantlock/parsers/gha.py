@@ -61,9 +61,10 @@ def normalize_permissions(perms: Any) -> tuple[list[str], str, bool]:
     if perms is _MISSING or perms is None:
         return [], "implicit_default", False
     if perms == "read-all":
-        return [f"{s}:read" for s in model.GHA_SCOPES], "read-all", True
+        return [f"{s}:read" for s in model.GHA_SCOPES if "read" in model.GHA_SCOPE_LEVELS[s]], "read-all", True
     if perms == "write-all":
-        return [f"{s}:write" for s in model.GHA_SCOPES], "write-all", True
+        return [f"{s}:write" if "write" in model.GHA_SCOPE_LEVELS[s] else f"{s}:read"
+                for s in model.GHA_SCOPES], "write-all", True
     if isinstance(perms, dict):
         out = []
         for k in sorted(perms):
