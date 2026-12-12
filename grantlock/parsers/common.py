@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterable
+import shlex
+from typing import Any, Callable, Iterable
+
+from .. import model
 
 STORAGE_RANK = {"inline": 3, "env": 2, "vault_ref": 1, "federated": 0}
 
@@ -106,3 +109,54 @@ def merge_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for f, ln, loc in sorted(ev, key=lambda t: (t[0], t[1] if t[1] is not None else -1, t[2]))
         ]
     return [merged[k] for k in sorted(merged)]
+
+
+# --------------------------------------------------------------------------
+# Command lines (compose command / entrypoint, Kubernetes args / command): D-069, D-071.
+# --------------------------------------------------------------------------
+_FLAG = re.compile(r"^-{1,2}([A-Za-z][A-Za-z0-9_.-]*)$")
+
+
+def split_command(value: Any) -> list[str] | None:
+    """An argv from a list (kept as is; non-strings dropped) or a string split shell-like, as Compose does for its
+    string form (it is not run by a shell). None when there is no command."""
+    if isinstance(value, list):
+        return [a for a in value if isinstance(a, str)]
+    if isinstance(value, str):
+        try:
+            return shlex.split(value)
+        except ValueError:  # unbalanced quotes: fall back to whitespace
+            return value.split()
+    return None
+
+
+def argv_secret_literals(argv: list[str], is_reference: Callable[[str], bool] = lambda v: False
+                         ) -> list[tuple[int, str | None, Any]]:
+    """Literal secrets on a command line -> [(index of the flag or argument, flag name or None, format)].
+
+    A flag whose name is credential-like (the D-006 name rule: --webhook-secret, --api-key, -password) takes the
+    next element, or the part after `=`, as its value, judged like an env value of that name (placeholders,
+    references, paths, hosts and credential-free URLs are not secrets). Any other element counts only when it has
+    a known secret shape (ghp_..., a URL with a password). `is_reference` adds surface-specific references
+    (Kubernetes `$(VAR)`). Values are inspected transiently; only the format class is returned."""
+    out: list[tuple[int, str | None, Any]] = []
+    consumed: set[int] = set()
+    for i, a in enumerate(argv):
+        if i in consumed:
+            continue
+        flag, eq, val = a.partition("=")
+        m = _FLAG.match(flag) if a.startswith("-") else None
+        if m and model.is_credential_name(m.group(1)):
+            if not eq:
+                nxt = argv[i + 1] if i + 1 < len(argv) else None
+                if nxt is None or nxt.startswith("-"):
+                    continue  # used as a switch, or its value is not on the line
+                consumed.add(i + 1)
+                val = nxt
+            if not is_reference(val) and model.literal_is_secret(m.group(1), val):
+                out.append((i, m.group(1), model.classify_literal(val)))
+            continue
+        v = val if m and eq else a
+        if not is_reference(v) and model.literal_is_secret(None, v):
+            out.append((i, None, model.classify_literal(v)))
+    return out

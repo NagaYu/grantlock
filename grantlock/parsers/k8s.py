@@ -8,6 +8,8 @@ names a ServiceAccount in sa.yaml; a Deployment names a Secret elsewhere):
 
 Secret ``data`` values are never base64-decoded and ``stringData`` values are
 never kept: only key names, the Secret type and a format class are recorded.
+ConfigMap ``data`` and container ``args`` / ``command`` are read for literal
+secrets only (D-070, D-071); their values are never kept either.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from typing import Any
 import yaml
 
 from .. import model
-from .common import LineFinder, merge_entries
+from .common import LineFinder, argv_secret_literals, merge_entries, split_command
 
 WORKLOAD_KINDS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "ReplicationController"}
 RBAC_ROLE_KINDS = {"Role", "ClusterRole"}
@@ -74,6 +76,14 @@ def _secret_identity(ns: str, secret: str, key: str | None) -> tuple[str, str, s
     return f"{prov}:k8s-secret:{name}", prov, name
 
 
+# `$(VAR)` in args / command is Kubernetes' expansion of a container env var: a reference, not a literal (D-071)
+_K8S_EXPANSION = re.compile(r"\$\([A-Za-z_][A-Za-z0-9_]*\)")
+
+
+def _has_k8s_expansion(value: str) -> bool:
+    return bool(_K8S_EXPANSION.search(value))
+
+
 def _sa_identity(ns: str, sa: str) -> str:
     return f"kubernetes:serviceaccount:{ns}/{sa}"
 
@@ -112,8 +122,11 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
     secrets: dict[tuple[str, str], dict[str, Any]] = {}
     sas: dict[tuple[str, str], dict[str, Any]] = {}
     roles: dict[tuple[str, str], dict[str, Any]] = {}
+    configmaps: dict[tuple[str, str], dict[str, Any]] = {}
     for o in objects:
-        if o["kind"] in ("Secret", "SealedSecret"):
+        if o["kind"] == "ConfigMap":
+            configmaps[(o["namespace"], o["name"])] = o
+        elif o["kind"] in ("Secret", "SealedSecret"):
             secrets[(o["namespace"], o["name"])] = o
         elif o["kind"] == "ServiceAccount":
             sas[(o["namespace"], o["name"])] = o
@@ -176,6 +189,32 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
                 entries.append(model.make_entry(
                     identity=ident, component=comp, provider=prov, ctype=ctype, name=cname, storage=storage, fmt=fmt,
                     resources=base_res(o), evidence=ev(o, f"{key}:", f"{block}.{key}")))
+
+    # ---- ConfigMaps (D-070): a literal secret under a credential-named key ------
+    # A ConfigMap is configuration, not a credential store: a key becomes an identity only when its value is itself
+    # a literal secret (G1). Ordinary settings, placeholders and references never do, and workloads reading the
+    # ConfigMap are not linked to it. The component kind is the declaration kind k8s_secret (holds credential
+    # material, is not a consumer), told apart by its local id `ConfigMap/<ns>/<name>`.
+    for (ns, name), o in sorted(configmaps.items()):
+        data = o["doc"].get("data")
+        if not isinstance(data, dict):
+            continue
+        comp = model.make_component("k8s_secret", name, o["file"], local_id=f"ConfigMap/{ns}/{name}")
+        for key in sorted(data, key=str):
+            key, v = str(key), data[key]
+            if not isinstance(v, str) or not model.literal_is_secret(key, v):
+                continue
+            fmt = model.classify_literal(v)
+            prov = model.infer_provider(key, [name])
+            if prov == "unknown":
+                prov = model.FORMAT_PROVIDER.get(fmt["class"], "unknown")
+            ctype = model.classify_type(key)
+            if ctype == "unknown":
+                ctype = model.FORMAT_TYPE.get(fmt["class"], "unknown")
+            entries.append(model.make_entry(
+                identity=f"{prov}:k8s-configmap:{ns}/{name}.{key}", component=comp, provider=prov, ctype=ctype,
+                name=f"{ns}/{name}.{key}", storage="inline", fmt=fmt, resources=base_res(o),
+                evidence=ev(o, f"{key}:", f"data.{key}")))
 
     # ---- ServiceAccounts (declarations) -----------------------------------
     for (ns, name), o in sorted(sas.items()):
@@ -245,7 +284,8 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
         res = base_res(o) + [{"kind": "image", "value": c["image"]} for c in containers if isinstance(c.get("image"), str)]
         raw: list[dict[str, Any]] = []
 
-        def use_secret(secret: str, key: str | None, locator: str, needle: str, env_name: str | None = None):
+        def use_secret(secret: str, key: str | None, locator: str, needle: str, env_name: str | None = None,
+                       provider_hint: bool = False):
             if not isinstance(secret, str):
                 return
             keys = [key] if key else None
@@ -258,6 +298,11 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
                 keys = sorted(found) or None
             for k in keys or [None]:
                 ident, prov, cname = _secret_identity(ns, secret, k)
+                if provider_hint and prov == "unknown" and env_name and (ns, secret) not in secrets:
+                    # a key file named by a credential-file env var (D-065): the Secret is not in the repository,
+                    # so the env var's name is the only provider evidence (e.g. GOOGLE_APPLICATION_CREDENTIALS -> gcp)
+                    prov = model.infer_provider(env_name, [o["name"]])
+                    ident = f"{prov}:k8s-secret:{cname}"
                 ctype = model.classify_type(k or "")
                 if ctype == "unknown" and env_name:
                     ctype = model.classify_type(env_name)
@@ -276,6 +321,28 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
                 evidence=ev(o, "serviceAccount", "spec.serviceAccountName")))
             if (ns, sa) not in sas:
                 warnings.append({"file": o["file"], "message": f"{o['kind']}/{o['name']} uses ServiceAccount '{sa}' not defined in the repository"})
+        # credential-file env vars that point into a mounted Secret volume (D-065): volume name -> (key, env name)
+        secret_vols = {v["name"]: v["secret"] for v in spec.get("volumes") or []
+                       if isinstance(v, dict) and isinstance(v.get("name"), str) and isinstance(v.get("secret"), dict)}
+        key_files: dict[str, tuple[str, str]] = {}
+
+        def key_file_in_secret_volume(c: dict[str, Any], path: str) -> tuple[str, str] | None:
+            for m in c.get("volumeMounts") or []:
+                if not isinstance(m, dict) or m.get("name") not in secret_vols or not isinstance(m.get("mountPath"), str):
+                    continue
+                mp = m["mountPath"].rstrip("/")
+                if isinstance(m.get("subPath"), str) and path == mp:
+                    return m["name"], m["subPath"]
+                if path.startswith(mp + "/"):
+                    rel = path[len(mp) + 1:]
+                    items = secret_vols[m["name"]].get("items") or []
+                    for it in items:
+                        if isinstance(it, dict) and it.get("path") == rel and it.get("key") is not None:
+                            return m["name"], str(it["key"])
+                    if "/" not in rel and not items:
+                        return m["name"], rel
+            return None
+
         for ci, c in enumerate(containers):
             for env in c.get("env") or []:
                 if not isinstance(env, dict) or not isinstance(env.get("name"), str):
@@ -297,16 +364,51 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
                             identity=model.identity_id(prov, en), component=comp, provider=prov, ctype=ctype, name=en,
                             storage="inline", fmt=fmt, resources=res, federation_available=fed, federation_reason=reason,
                             evidence=ev(o, f"name: {en}", loc)))
+                    elif model.is_credential_name(en) and model.looks_like_key_file(v):
+                        # a credential file read from a path (D-065, as compose D-024): the key lives outside the manifest
+                        linked = key_file_in_secret_volume(c, v.strip())
+                        if linked:
+                            key_files.setdefault(linked[0], (linked[1], en))
+                        else:
+                            prov = model.infer_provider(en, [o["name"]])
+                            ctype = model.classify_type(en)
+                            fed, reason = model.federation_context("k8s_workload", prov, "env", ctype)
+                            raw.append(model.make_entry(
+                                identity=model.identity_id(prov, en), component=comp, provider=prov, ctype=ctype, name=en,
+                                storage="env", resources=res, federation_available=fed, federation_reason=reason,
+                                evidence=ev(o, f"name: {en}", loc)))
                     continue
                 vf = env.get("valueFrom") if isinstance(env.get("valueFrom"), dict) else {}
                 ref = vf.get("secretKeyRef") if isinstance(vf.get("secretKeyRef"), dict) else None
                 if ref:
                     use_secret(ref.get("name"), str(ref.get("key")) if ref.get("key") is not None else None, loc, f"name: {en}", en)
+            # args / command: literal secrets on the container's command line (D-071), scoped to the workload
+            cname_c = c["name"] if isinstance(c.get("name"), str) else f"containers[{ci}]"
+            for where in ("command", "args"):
+                argv = split_command(c.get(where)) if isinstance(c.get(where), list) else None
+                for i, flag, fmt in argv_secret_literals(argv or [], _has_k8s_expansion):
+                    part = f"{where}.{flag}" if flag else f"{where}[{i}]"
+                    prov = model.infer_provider(flag or "", [o["name"]])
+                    if prov == "unknown":
+                        prov = model.FORMAT_PROVIDER.get(fmt["class"], "unknown")
+                    ctype = model.classify_type(flag or "")
+                    if ctype == "unknown":
+                        ctype = model.FORMAT_TYPE.get(fmt["class"], "unknown")
+                    fed, reason = model.federation_context("k8s_workload", prov, "inline", ctype)
+                    raw.append(model.make_entry(
+                        identity=f"{prov}:{comp['id']}:containers[{ci}].{part}", component=comp, provider=prov,
+                        ctype=ctype, name=f"{cname_c}.{part}", storage="inline", fmt=fmt, resources=res,
+                        federation_available=fed, federation_reason=reason,
+                        evidence=ev(o, f"-{flag}" if flag else f"{where}:", f"containers[{ci}].{where}[{i}]")))
             for ef in c.get("envFrom") or []:
                 if isinstance(ef, dict) and isinstance(ef.get("secretRef"), dict):
                     use_secret(ef["secretRef"].get("name"), None, f"containers[{ci}].envFrom", "secretRef")
         for vi, vol in enumerate(spec.get("volumes") or []):
             if isinstance(vol, dict) and isinstance(vol.get("secret"), dict):
+                if vol.get("name") in key_files:
+                    k, en = key_files[vol["name"]]
+                    use_secret(vol["secret"].get("secretName"), k, f"volumes[{vi}]", "secretName", en, provider_hint=True)
+                    continue
                 items = vol["secret"].get("items") or []
                 keys = [str(i["key"]) for i in items if isinstance(i, dict) and i.get("key") is not None]
                 for k in keys or [None]:
@@ -320,7 +422,9 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
     used = {e["identity_id"] for e in entries if e["component"]["kind"] == "k8s_workload"}
     # a Secret any key of which a workload uses is "in use": G6 stays on the workload (no double counting)
     used_secrets = {e["component"]["id"] for e in entries if e["component"]["kind"] == "k8s_secret" and e["identity_id"] in used}
+    # ConfigMaps are excluded: their readers are not tracked, so "no workload uses it" is not known (D-070)
     static_unused = [e for e in entries if e["component"]["kind"] == "k8s_secret"
+                     and ":k8s-configmap:" not in e["identity_id"]
                      and e["credential"]["provider"] in DECLARATION_FEDERATION
                      and e["credential"]["type"] in model.STATIC_KEY_TYPES and e["component"]["id"] not in used_secrets]
     for e in static_unused:

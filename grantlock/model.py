@@ -256,7 +256,7 @@ def is_placeholder(value: str) -> bool:
 
 
 def is_non_secret_literal(value: str) -> bool:
-    """Booleans, numbers, paths and plain URLs without credentials are configuration."""
+    """Booleans, numbers, paths, plain URLs without credentials and host names are configuration."""
     v = value.strip()
     if v.lower() in {"true", "false", "yes", "no", "on", "off", "0", "1"}:
         return True
@@ -266,7 +266,73 @@ def is_non_secret_literal(value: str) -> bool:
         return True
     if re.match(r"^[a-z][a-z0-9+.-]*://", v) and not url_has_password(v):
         return True
+    if looks_like_host(v):  # D-062 (was compose-only, D-049)
+        return True
     return False
+
+
+_HOST = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?$")
+_IPV4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def looks_like_host(value: str) -> bool:
+    """A lowercase host name with a numeric port (cache:6379), or a dotted one whose last label is alphabetic
+    (db.internal, redis.apps.svc.cluster.local), or an IPv4 address. Deliberately narrow so that a
+    password-like string (mixed case, no dot/port, or a dotted string ending in digits) is not taken for a host
+    (D-049, generalised to every surface by D-062)."""
+    v = value.strip()
+    if not _HOST.match(v):
+        return False
+    host, _, port = v.partition(":")
+    if port:
+        return True
+    if _IPV4.match(host):
+        return True
+    if "." not in host:
+        return False
+    last = host.rsplit(".", 1)[1]
+    return len(last) >= 2 and last.isalpha()
+
+
+_KEY_FILE_EXT = (".json", ".pem", ".key", ".p12", ".pfx", ".crt", ".jks")
+
+
+def looks_like_key_file(value: str) -> bool:
+    """A filesystem path (absolute, relative or with a key-file extension); never a URL or a bare host name."""
+    v = value.strip()
+    if not v or "://" in v or any(c.isspace() for c in v):
+        return False
+    if v.startswith(("/", "./", "../", "~/")) or re.match(r"^[A-Za-z]:\\", v):
+        return True
+    return "/" in v or v.lower().endswith(_KEY_FILE_EXT)
+
+
+def is_config_url(value: str) -> bool:
+    """A URL that carries no credential: no password in its userinfo (literal or interpolated), no referenced
+    variable with a credential name, no credential-named query parameter. `redis://${REDIS_HOST}:6379/0` is
+    configuration; `postgres://app:${PG_PASSWORD}@db/app` is not (D-062)."""
+    v = value.strip()
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", v, re.IGNORECASE):
+        return False
+    m = _URL_USERINFO.match(v)
+    if m and ":" in m.group(1) and m.group(1).split(":", 1)[1] != "":
+        return False
+    if any(is_credential_name(n) for n in referenced_names(v)):
+        return False
+    query = v.split("?", 1)[1] if "?" in v else ""
+    for part in query.split("&"):
+        k = part.split("=", 1)[0]
+        if k and is_credential_name(k):
+            return False
+    return True
+
+
+def is_configuration_value(name: str, value: str) -> bool:
+    """A value in a credential-named key that is configuration, not a credential and not a reference to one:
+    a credential-free URL or a host name. Webhook names are excluded: for them the URL is the credential (D-062)."""
+    if _WEBHOOK.search(norm_name(name)):
+        return False
+    return looks_like_host(value) or is_config_url(value)
 
 
 _URL_USERINFO = re.compile(r"^[a-z][a-z0-9+.-]*://([^/@\s]*)@", re.IGNORECASE)
@@ -429,10 +495,20 @@ def wildcard_reasons(scopes: Iterable[str], scope_source: str = "unknown") -> li
     return reasons
 
 
-def lifespan_for(storage: str, ctype: str) -> str:
+_CLIENT_SECRET = re.compile(r"(^|_)CLIENT_SECRET(_|$)")
+
+
+def is_client_secret_name(name: str | None) -> bool:
+    """An OAuth / app-registration *client secret* (AZURE_CLIENT_SECRET, client_secret, clientSecret): a static
+    credential issued to an application, unlike the tokens a client obtains and refreshes (D-072)."""
+    return bool(name) and bool(_CLIENT_SECRET.search(norm_name(name)))
+
+
+def lifespan_for(storage: str, ctype: str, name: str | None = None) -> str:
     if storage == "federated":
         return "ephemeral"
-    if ctype == "oauth" and storage == "vault_ref":
+    if ctype == "oauth" and storage == "vault_ref" and not is_client_secret_name(name):
+        # tokens a client keeps and refreshes (delegated OAuth, D-008) rotate; a stored client secret does not (D-072)
         return "rotating"
     if ctype == "unknown":
         return "unknown"
@@ -479,7 +555,7 @@ def make_entry(
         "scope_source": scope_source,
         "resources": sort_resources(resources),
         "owner": None,
-        "lifespan": lifespan or lifespan_for(storage, ctype),
+        "lifespan": lifespan or lifespan_for(storage, ctype, name),
         "context": {"federation_available": federation_available, "reason": federation_reason},
         "evidence": sorted(
             (dict(e) for e in evidence),

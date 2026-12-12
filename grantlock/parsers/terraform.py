@@ -261,6 +261,40 @@ def string_value(raw: str) -> str | None:
     return None
 
 
+_OBJ_PAIR = re.compile(r'(?:"((?:[^"\\]|\\.)+)"|(?<![\w.$"-])([A-Za-z_][A-Za-z0-9_-]*))\s*[=:]\s*("(?:[^"\\]|\\.)*")')
+_INNER_OBJ = re.compile(r"\{[^{}]*\}")
+
+
+def nested_string_pairs(raw: str) -> list[tuple[str, str]]:
+    """(key, literal) pairs inside an object / list / function-call expression such as
+    `{ API_KEY = "..." }` or `jsonencode([{ name = "API_KEY", value = "..." }])` (D-064).
+    A `{ name = "X", value = "..." }` object yields ("X", value). Interpolated strings are not literals.
+    Plain strings and heredocs are handled by `string_value` and are not read here."""
+    r = raw.strip()
+    if not r or r[0] not in "{[" and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(", r):
+        return []
+    out: list[tuple[str, str]] = []
+    consumed: list[tuple[int, int]] = []
+    for obj in _INNER_OBJ.finditer(r):
+        pairs = {}
+        for m in _OBJ_PAIR.finditer(obj.group(0)):
+            key = m.group(1) if m.group(1) is not None else m.group(2)
+            pairs.setdefault(key.lower(), (key, m.group(3)))
+        if "name" in pairs and "value" in pairs:
+            n, v = string_value(pairs["name"][1]), string_value(pairs["value"][1])
+            if n is not None and v is not None:
+                out.append((n, v))
+            consumed.append(obj.span())
+    for m in _OBJ_PAIR.finditer(r):
+        if any(a <= m.start() < b for a, b in consumed):
+            continue
+        key = m.group(1) if m.group(1) is not None else m.group(2)
+        v = string_value(m.group(3))
+        if v is not None:
+            out.append((key, v))
+    return out
+
+
 def string_list(raw: str) -> list[str]:
     raw = raw.strip()
     if raw.startswith("["):
@@ -562,12 +596,45 @@ def _build_module(mod: str, blocks: list[Block], warnings) -> list[dict[str, Any
 
     # literal secrets anywhere (provider keys, passwords, variable defaults) ---------
     def scan_literals(blk: Block, owner: Block, path: str):
+        # `env { name = "X" value = "..." }` blocks (Cloud Run, kubernetes provider ...): judge the value by X (D-064)
+        pair_name = string_value(blk.attrs["name"].raw) if "name" in blk.attrs and "value" in blk.attrs else None
         for an in sorted(blk.attrs):
             if an in POLICY_ATTRS:
                 continue
             a = blk.attrs[an]
             v = string_value(a.raw)
-            if v is None or not model.literal_is_secret(an, v):
+            if pair_name is not None and an in ("name", "value"):
+                if an == "value" and v is not None and model.literal_is_secret(pair_name, v):
+                    nfmt = model.classify_literal(v)
+                    oaddr = owner.address() or owner.type
+                    prov = model.infer_provider(pair_name, [oaddr])
+                    if prov == "unknown":
+                        prov = model.FORMAT_PROVIDER.get(nfmt["class"], "unknown")
+                    ctype = model.classify_type(pair_name)
+                    if ctype == "unknown":
+                        ctype = model.FORMAT_TYPE.get(nfmt["class"], "unknown")
+                    pname = f"{oaddr}.{path}{pair_name}"
+                    add(owner, "terraform", ident(prov, pname), prov, ctype, pname, "inline", fmt=nfmt,
+                        fed=(False, None), line=a.line, locator=f"{oaddr}.{path}value")
+                continue
+            if v is None:
+                # literals nested in a map / list of objects, e.g. a Lambda's environment variables (D-064)
+                for key, nv in nested_string_pairs(a.raw):
+                    if not model.literal_is_secret(key, nv):
+                        continue
+                    nfmt = model.classify_literal(nv)
+                    oaddr = owner.address() or owner.type
+                    prov = model.infer_provider(key, [oaddr])
+                    if prov == "unknown":
+                        prov = model.FORMAT_PROVIDER.get(nfmt["class"], "unknown")
+                    ctype = model.classify_type(key)
+                    if ctype == "unknown":
+                        ctype = model.FORMAT_TYPE.get(nfmt["class"], "unknown")
+                    pname = f"{oaddr}.{path}{an}.{key}"
+                    add(owner, "terraform", ident(prov, pname), prov, ctype, pname, "inline", fmt=nfmt,
+                        fed=(False, None), line=a.line, locator=pname)
+                continue
+            if not model.literal_is_secret(an, v):
                 continue
             fmt = model.classify_literal(v)
             oaddr = owner.address() or owner.type

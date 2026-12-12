@@ -139,6 +139,12 @@ def _parse_server(rel_path, root_key, srv_name, srv, lf: LineFinder, root_line) 
             val = inline_val if inline_val else (args[i + 1] if i + 1 < len(args) else "")
             if val and not model.is_reference(val):
                 scopes += _scope_tokens(_SCOPE_FLAGS[flag], val)
+    # remote servers: scope headers such as X-MCP-Toolsets (D-063)
+    for h in sorted(headers):
+        v = headers[h]
+        if isinstance(v, str) and model.is_scope_name(h) and v.strip() and not model.referenced_names(v) \
+                and not model.is_reference(v) and not model.literal_is_secret(None, v):
+            scopes += _scope_tokens(_scope_kind_for_name(model.norm_name(h)), v)
     oscopes = oauth.get("scopes", oauth.get("scope"))
     if isinstance(oscopes, list):
         scopes += [s for s in oscopes if isinstance(s, str)]
@@ -181,6 +187,12 @@ def _parse_server(rel_path, root_key, srv_name, srv, lf: LineFinder, root_line) 
             continue
         refs = model.referenced_names(v)
         if model.is_credential_name(k):
+            if not model.is_reference(v) and model.is_configuration_value(k, v):
+                # a credential-free URL or a host name is configuration, as in compose (D-062; D-049)
+                h = model.url_host(v) if "://" in v else v.strip().split(":")[0]
+                if h:
+                    resources.append({"kind": "host", "value": h})
+                continue
             # `"GITHUB_PERSONAL_ACCESS_TOKEN": "${GH_PAT}"` -> the source variable is GH_PAT
             name = refs[0] if len(refs) == 1 and model.is_reference(v) else k
             add(name, "env", loc, ['"env"', f'"{k}"'], ctype=model.classify_type(k) if name != k and model.classify_type(name) == "unknown" else None)
@@ -195,8 +207,8 @@ def _parse_server(rel_path, root_key, srv_name, srv, lf: LineFinder, root_line) 
     # ---- headers ----------------------------------------------------------
     for h in sorted(headers):
         v = headers[h]
-        if not isinstance(v, str):
-            continue
+        if not isinstance(v, str) or model.is_scope_name(h):
+            continue  # scope headers were read above (D-063)
         loc = f"{base}.headers.{h}"
         refs = model.referenced_names(v)
         if refs and not model.literal_is_secret(h, v):

@@ -8,7 +8,7 @@ The core is a set of pure, stateless functions:
 The core never performs network I/O and never records secret values.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def scan(repo_path):

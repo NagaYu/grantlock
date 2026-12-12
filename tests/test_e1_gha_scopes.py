@@ -1,4 +1,4 @@
-"""E-1 (D-054): GHA permission key table surfaces@2026-12, and E-2 (D-060): version 0.2.0.
+"""E-1 (D-054): GHA permission key table surfaces@2026-12, and the version (E-2, D-060: 0.2.0; D-076: 0.3.0).
 
 BUSINESS-PHASE1-DESIGN §3.2.2 / §3.4 V-1. Only the expansion of `read-all`/`write-all`
 uses the per-key levels; an explicit `permissions:` mapping keeps key names as written.
@@ -98,10 +98,10 @@ jobs:
     assert model.wildcard_reasons(tok[0]["scopes"], tok[0]["scope_source"]) == ["permissions: write-all"]
 
 
-# --- E-2 -----------------------------------------------------------------------
+# --- E-2 (0.2.0), then D-076 (0.3.0) ---------------------------------------------
 
-def test_version_is_0_2_0_everywhere():
-    assert grantlock.__version__ == "0.2.0"
-    assert model.GENERATOR == {"name": "grantlock", "version": "0.2.0"}
+def test_version_is_0_3_0_everywhere():
+    assert grantlock.__version__ == "0.3.0"
+    assert model.GENERATOR == {"name": "grantlock", "version": "0.3.0"}
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert re.search(r'^version = "0\.2\.0"$', pyproject, re.M)
+    assert re.search(r'^version = "0\.3\.0"$', pyproject, re.M)

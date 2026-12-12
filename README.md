@@ -18,6 +18,83 @@ credentials, the compute that uses them).
 > sealed, independently written benchmark (GATE 2) **has not been passed**; the full gate history is
 > below. Not published on PyPI. See [License](#license).
 
+## Changes in v0.3.0
+
+v0.3.0 is v0.2.0 (`f275b23`) plus eight changes to detection rules in `grantlock/`, the version
+0.3.0, and the tests that cover them. The rules are recorded in the development decision log as
+D-062 to D-065 (fix round 3) and D-069 to D-072 (fix round 4); that part of the log is not
+published, and this list is its summary. The corpora in `bench/`, the specification and the
+scoring harness in this repository are unchanged.
+
+- **Configuration values under credential-like names (D-062).** A host name (`cache:6379`,
+  `db.internal`) or a URL without a password (`REDIS_URL=redis://cache:6379/0`) is no longer
+  treated as a credential on any surface; fix round 2 had narrowed this for compose only. A
+  webhook URL and a URL with a password still are. Cost: a lowercase value with a dot or a port
+  under a credential-like name is not reported as G1.
+- **MCP scope headers (D-063).** Literal scope headers of remote MCP servers (`X-MCP-Toolsets`
+  and similar) are read as scopes: `all` is G3, a widening is G2.
+- **Terraform nested literals (D-064).** Literal secrets inside object and list expressions,
+  function calls such as `jsonencode(...)`, and `name` / `value` blocks are G1, judged by the
+  `name`.
+- **Kubernetes key files (D-065).** A credentials-file variable (`GOOGLE_APPLICATION_CREDENTIALS`,
+  `*_KEY_FILE`) pointing into a Secret volume of the same container is tied to that Secret key,
+  so a static key where federation is available is G6.
+- **compose `command` / `entrypoint` (D-069) and Kubernetes container `args` / `command`
+  (D-071).** A literal secret after a credential-like flag (`--api-token <value>`,
+  `--token=<value>`) is G1. Kubernetes `$(VAR)` is a reference, not a literal.
+- **Kubernetes ConfigMap (D-070).** A literal secret under a credential-like key in `data` is G1.
+- **Stored OAuth client secrets (D-072).** A client secret (`AZURE_CLIENT_SECRET`, `client_secret`,
+  and the static `client-secret` input of the cloud login actions) is long-lived wherever it is
+  stored, so it can be G6 where federation is available. Delegated OAuth tokens, refresh tokens
+  and client IDs stay rotating.
+- **Version 0.3.0.** `generator.version` in every output reads `0.3.0`. Lockfiles written by
+  0.1.0 and 0.2.0 remain readable.
+
+### One-time findings when you upgrade
+
+0.3.0 sees things 0.2.0 did not. Checking a `grantlock.json` written by 0.2.0 (or earlier) with
+0.3.0 can therefore report findings once. Re-run `grantlock lock`, review the diff and commit it.
+
+| Configuration | Reported once, on the first check with 0.3.0 | Afterwards |
+|---|---|---|
+| A literal secret on a compose `command` / `entrypoint` or a Kubernetes `args` / `command` line, or in a ConfigMap | G1 and G7 (introduced); G4 as well if no owner covers the file | G1 (unchanged) |
+| A literal secret inside a nested Terraform expression or block | G1 and G7 (introduced) | G1 (unchanged) |
+| A stored client secret (Secret, SealedSecret, `secrets.*CLIENT_SECRET`, a compose file secret, the static `client-secret` input) where federation is available | G6 (introduced) and drift `lifespan_changed` | G6 (unchanged) |
+| The same without a federation context | drift `lifespan_changed` only | nothing |
+| A Kubernetes Secret volume tied to a key-file variable | G7 and G8 (the identity is renamed `…/<secret>` → `…/<secret>.<key>`), and G6 where it applies | as for any identity |
+| A remote MCP server whose scope header is already `all` | G3 (introduced) | as for any identity |
+
+G7 is critical in production, and G3 is critical in production when newly introduced, so a CI
+gate on `grantlock check` can fail once on the upgrade until the lock is re-made.
+
+### How 0.3.0 was checked
+
+The full test suite (455 tests) passes. Re-scoring the disclosed corpora (dev, dev-ext, holdouts
+v1 and v2): no planted case that was detected before is missed now, and clean false positives
+stay at 0. Outputs on dev, dev-ext and holdout v1 are byte-identical apart from the version
+string; on holdout v2 the four misses left after fix round 2 (G1, G2, G3 and G6, one each) are
+now found, so every class is 8/8. That is re-verification on seen corpora, not a gate result.
+
+0.3.0 was then scored twice, each time once, on new sealed corpora pre-registered before they
+were generated, against the same bar: clean false positives ≤ 5%; G2, G3 and G7 each ≥ 80% and
+their mean ≥ 90%; G4, G5, G6 and G8 each ≥ 80%; G1 ≥ 80%; strict matching on class, file and
+component.
+
+- Holdout v3 (160 cases; rules D-062 to D-065 only): **failed**, because G1 recall was 7/10
+  against 80%. Clean false positives 0/60; G6 9/10; the other classes 10/10.
+- Holdout v4 (160 cases; the 0.3.0 rules): **passed**. Clean false positives 0/60 (95% upper
+  bound 4.9%); G1 9/10; G7 9/10; G2, G3, G4, G5, G6 and G8 10/10 each.
+
+Limits of this evidence: with 10 cases per class, 9/10 is consistent with a true recall as low as
+about 61%, and G1 and G7 are each one case above the bar. Holdout v3 was written in the same
+session that made the fixes; holdout v4 in a separate session of the same model family. Neither
+comes from an independent author, so both are weaker evidence than holdouts v1 and v2. The v3 and
+v4 corpora, their generators and scoring records are not published.
+
+**This does not change the gate record. GATE 2 is still FAIL.** GATE 2 was decided on holdout v2,
+which has since been seen; the v4 result is a pass of a later pre-registered bar, not a GATE 2
+pass.
+
 ## Changes in v0.2.0
 
 v0.2.0 is v1 (`f454046`) plus three changes to `grantlock/` and the tests that cover them. The
@@ -129,6 +206,16 @@ false positives ≤ 5%.
 | Fix round 2 | — | The single compose rule behind all five false positives was narrowed, and a format-table / schema mismatch behind the exception was fixed | — |
 | Re-verification (not a gate) | Holdout v2, now disclosed | Clean false positives 0/16, G1 7/8, diff 8/8; G2, G3, G7 unchanged | not a pass |
 
+Later sealed corpora for 0.3.0 (pre-registered, same bar plus per-class floors for G1, G4, G5, G6
+and G8; **not written by independent authors**; not GATE 2):
+
+| Step | Corpus | Result | Outcome |
+|---|---|---|---|
+| Fix round 3 | — | Four rules changed (D-062 to D-065) | — |
+| Holdout v3 | Sealed, written in the session that made the fixes | G1 7/10, G6 9/10, other classes 10/10; clean false positives 0/60 | **Fail** (G1) |
+| Fix round 4 | — | Four rules changed (D-069 to D-072) | — |
+| Holdout v4 | Sealed, written in a separate session of the same model family | G1 9/10, G7 9/10, other classes 10/10; clean false positives 0/60 | Pass (small margins; see "Changes in v0.3.0") |
+
 **The pre-registered GATE 2 has not been passed.** Holdouts v1 and v2 have both been seen after
 scoring, so results on them are re-verification only. Passing would require a new sealed holdout.
 Details: [`reports/phase2.md`](reports/phase2.md), [`reports/phase2-fix.md`](reports/phase2-fix.md),
@@ -159,12 +246,20 @@ prefix-only imitations, which disadvantages the baselines.
 
 ## Known limitations
 
-- Terraform: literals inside nested maps / objects (e.g. a function's environment variables) are not read.
-- MCP: toolsets selected through an HTTP header of a remote MCP server are not read as scopes.
-- Kubernetes: a service-account key file mounted from a Secret volume (with its path in an env var) is
-  not recognized as a static key.
-- MCP: a credential-named key holding a non-secret literal is treated as a credential reference
-  (compose was narrowed in fix round 2; the MCP parser was not).
+The four limitations listed for v0.2.0 (nested Terraform literals, MCP scope headers, Kubernetes
+key files from Secret volumes, MCP configuration values under credential-like names) are
+addressed in v0.3.0. What remains known:
+
+- A credential whose name is not on GrantLock's list (for example Redis `--requirepass` with a
+  plain password, or a variable named `*_SDK_KEY`) is not detected unless the value has a known
+  shape. Holdout v4 missed one G1 and one G7 case this way.
+- Shell script bodies (`sh -c "..."`, compose `healthcheck.test`) and files embedded in a
+  ConfigMap (`app.properties: |`) are not read. Services that read a ConfigMap are not tied to it
+  (no G5 / G6 through a ConfigMap).
+- A lowercase value with a dot or a port under a credential-like name is treated as a
+  configuration value, not a secret (D-062).
+- Helm templates and other manifests that are not valid YAML are not read.
+- The false-positive rate on real repositories has not been measured for 0.3.0.
 
 ## Repository layout
 

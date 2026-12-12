@@ -2,7 +2,8 @@
 
 Pure: ``parse_compose(rel_path, text) -> (entries, warnings)``. Reads, per
 service: ``environment`` (map and list forms), ``env_file``, ``secrets``
-(service references + top-level definitions) and ``build.args``. Literal
+(service references + top-level definitions), ``build.args`` and literal
+secrets on the ``command`` / ``entrypoint`` line (D-069). Literal
 values are inspected only to classify their shape and are then dropped; the
 contents of ``secrets.*.file`` targets are never read.
 """
@@ -16,7 +17,7 @@ from typing import Any
 import yaml
 
 from .. import model
-from .common import LineFinder, merge_entries
+from .common import LineFinder, argv_secret_literals, merge_entries, split_command
 
 KIND = "compose_service"
 _FILE_RE = re.compile(r"^(docker-)?compose(\.[A-Za-z0-9_.-]+)?\.ya?ml$")
@@ -54,26 +55,14 @@ def _interp(value: str) -> tuple[list[str], list[str], bool]:
     return names, defaults, whole
 
 
-_HOST = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::\d{1,5})?$")
-
-
 def _looks_like_host(value: str) -> bool:
-    """Lowercase host name that is dotted or carries a numeric port (e.g. db.internal, cache:6379)."""
-    v = value.strip()
-    return bool(_HOST.match(v)) and ("." in v or ":" in v)
-
-
-_KEY_FILE_EXT = (".json", ".pem", ".key", ".p12", ".pfx", ".crt", ".jks")
+    """Host name (optionally with port): configuration. The rule now lives in the model and applies to every
+    surface (D-062; compose-only before, D-049)."""
+    return model.looks_like_host(value)
 
 
 def _looks_like_key_file(value: str) -> bool:
-    """A filesystem path (absolute, relative or with a key-file extension); never a URL or a bare host name."""
-    v = value.strip()
-    if not v or "://" in v or any(c.isspace() for c in v):
-        return False
-    if v.startswith(("/", "./", "../", "~/")) or re.match(r"^[A-Za-z]:\\", v):
-        return True
-    return "/" in v or v.lower().endswith(_KEY_FILE_EXT)
+    return model.looks_like_key_file(value)
 
 
 def _pairs(obj: Any) -> list[tuple[str, Any]]:
@@ -148,7 +137,10 @@ def parse_compose(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[
                 if not isinstance(v, str):
                     continue  # numbers / booleans are configuration
                 names, defaults, whole = _interp(v)
-                secret_default = next((d for d in defaults if model.literal_is_secret(k, d)), None)
+                # a default fills the interpolated part only: judge it by the key name when it is the whole value,
+                # else by a credential-named referenced variable (redis://${HOST:-cache}:6379 -> `cache` is a host) (D-062)
+                dname = k if whole else next((n for n in names if model.is_credential_name(n)), None)
+                secret_default = next((d for d in defaults if model.literal_is_secret(dname, d)), None)
                 if secret_default is not None:
                     add(k, "inline", loc, k, fmt=model.classify_literal(secret_default))
                     continue
@@ -156,6 +148,8 @@ def parse_compose(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[
                     if model.url_has_password(_INTERP.sub("", v)):
                         add(k, "inline", loc, k, fmt={"class": "connection_string_with_password", "prefix": None})
                     elif model.is_credential_name(k):
+                        if not whole and model.is_configuration_value(k, v):
+                            continue  # e.g. redis://${REDIS_HOST}:6379/0 carries no credential (D-062)
                         name = names[0] if whole and len(names) == 1 else k
                         add(name, "env", loc, k, ctype=model.classify_type(k) if model.classify_type(name) == "unknown" else None)
                     else:
@@ -180,6 +174,22 @@ def parse_compose(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[
         build = s.get("build")
         if isinstance(build, dict):
             read_vars(_pairs(build.get("args")), "build.args")
+
+        # command / entrypoint: the container's argv (list form, or the string form split shell-like by Compose).
+        # Only literal secrets are read; references on the line are not identities (D-069).
+        for where in ("entrypoint", "command"):
+            argv = split_command(s.get(where))
+            for i, flag, fmt in argv_secret_literals(argv or []):
+                part = f"{where}.{flag}" if flag else f"{where}[{i}]"
+                prov = model.infer_provider(flag or "", context)
+                if prov == "unknown":
+                    prov = model.FORMAT_PROVIDER.get(fmt["class"], "unknown")
+                ctype = model.classify_type(flag or "")
+                if ctype == "unknown":
+                    ctype = model.FORMAT_TYPE.get(fmt["class"], "unknown")
+                # scoped to the service, like nameless MCP literals (D-008): equal flags in two services are not one identity
+                add(f"{svc}.{part}", "inline", f"services.{svc}.{where}[{i}]", f"-{flag}" if flag else f"{where}:",
+                    fmt=fmt, provider=prov, ctype=ctype, identity=f"{prov}:{component['id']}:{part}")
 
         # env_file: one identity per referenced file (contents are a .env declaration surface)
         env_files = s.get("env_file")

@@ -300,6 +300,8 @@ def _parse_job(rel_path, wf_name, wf_perms, wf_env, triggers, job_id, job, lf, j
                     identity=model.identity_id(prov, name), component=component, provider=prov, ctype=ctype,
                     name=name, storage="vault_ref", resources=resources, federation_available=fed,
                     federation_reason=reason,
+                    # a static input of a cloud login action is long-lived material by definition (D-072)
+                    lifespan="long_lived" if tpath in static_override else None,
                     evidence=[{"file": rel_path, "line": (lf.find(needle, job_line) if origin == "job" else lf.find(needle)) or job_line,
                                "locator": loc}],
                 ))
