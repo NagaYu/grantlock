@@ -51,6 +51,10 @@ def merge_policy(user: dict[str, Any] | None) -> dict[str, Any]:
             re.compile(p)
         except re.error as exc:
             raise PolicyError(f"invalid production pattern {p!r}: {exc}") from None
+        problem = _backtracking_risk(p)
+        if problem:
+            raise PolicyError(f"production pattern {p!r} is refused: {problem} (A-10: such a pattern can take "
+                              "exponential time on a crafted name)")
     pol["declared_owners"] = dict(user.get("declared_owners") or {})
     pol["strict_recorded_g3"] = bool(user.get("strict_recorded_g3", False))
     return pol
@@ -62,9 +66,56 @@ def load_policy(path: str | os.PathLike[str] | None) -> dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             user = json.load(fh)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise PolicyError(f"cannot read policy: {exc.__class__.__name__}") from None
     return merge_policy(user)
+
+
+try:  # the regular-expression parser of the running Python (3.11+: re._parser; 3.10: sre_parse)
+    from re import _parser as _sre_parse  # type: ignore[attr-defined]
+    from re import _constants as _sre_c  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover - Python 3.10
+    import sre_constants as _sre_c  # type: ignore[no-redef]
+    import sre_parse as _sre_parse  # type: ignore[no-redef]
+
+_REPEATS = {_sre_c.MAX_REPEAT, _sre_c.MIN_REPEAT} | ({getattr(_sre_c, "POSSESSIVE_REPEAT")}
+                                                    if hasattr(_sre_c, "POSSESSIVE_REPEAT") else set())
+
+
+def _backtracking_risk(pattern: str) -> str | None:
+    """A static, conservative check against exponential backtracking (A-10). Refused: a back reference anywhere, and
+    a repetition (upper bound above 1) whose body contains another such repetition or an alternation `|` — the
+    shapes of `(a+)+`, `(a|aa)+`, `(?:x*y*)*`. The default pattern has neither. Polynomial shapes (`.*a.*`) pass."""
+    def walk(items, inside_repeat):
+        for op, av in items:
+            if op in (_sre_c.GROUPREF, _sre_c.GROUPREF_EXISTS):
+                return "it uses a back reference"
+            if op in _REPEATS:
+                lo, hi, body = av
+                if hi == _sre_c.MAXREPEAT or hi > 1:
+                    if inside_repeat:
+                        return "it nests a repetition inside a repetition"
+                    found = walk(body, True)
+                else:
+                    found = walk(body, inside_repeat)
+            elif op == _sre_c.BRANCH:
+                if inside_repeat:
+                    return "it repeats an alternation (|)"
+                found = None
+                for alt in av[1]:
+                    found = found or walk(alt, inside_repeat)
+            elif op == _sre_c.SUBPATTERN:
+                found = walk(av[-1], inside_repeat)
+            elif op in (_sre_c.ASSERT, _sre_c.ASSERT_NOT):
+                found = walk(av[1], inside_repeat)
+            elif op == _sre_c.IN:
+                found = None  # a character class is one character: no backtracking of its own
+            else:
+                found = None
+            if found:
+                return found
+        return None
+    return walk(_sre_parse.parse(pattern, re.IGNORECASE), False)
 
 
 # every resource kind except triggers (event names are not deployment targets)

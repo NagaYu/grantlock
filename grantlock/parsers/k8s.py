@@ -20,7 +20,7 @@ from typing import Any
 import yaml
 
 from .. import model
-from .common import LineFinder, argv_secret_literals, merge_entries, split_command
+from .common import LineFinder, argv_secret_literals, merge_entries, seq, split_command
 
 WORKLOAD_KINDS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "ReplicationController"}
 RBAC_ROLE_KINDS = {"Role", "ClusterRole"}
@@ -48,7 +48,7 @@ def load_objects(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[d
     try:
         nodes = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
         docs = list(yaml.safe_load_all(text))
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         mark = getattr(exc, "problem_mark", None)
         return [], [{"file": rel_path, "message": f"unparseable Kubernetes YAML near line {mark.line + 1 if mark else '?'} (templated manifest?)"}]
     objs: list[dict[str, Any]] = []
@@ -56,13 +56,15 @@ def load_objects(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[d
     for i, doc in enumerate(docs):
         line = lines[i] if i < len(lines) else 1
         items = doc.get("items") if isinstance(doc, dict) and doc.get("kind") == "List" else [doc]
-        for d in items or []:
+        for d in seq(items or []):
             if isinstance(d, dict) and isinstance(d.get("apiVersion"), str) and isinstance(d.get("kind"), str):
                 md = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
-                if not isinstance(md.get("name"), str):
+                if not isinstance(md.get("name"), str) or not md["name"]:
                     continue
                 objs.append({"doc": d, "kind": d["kind"], "name": md["name"],
-                             "namespace": md.get("namespace") if isinstance(md.get("namespace"), str) else "default",
+                             # an empty namespace is the default one, as kubectl applies it (A-6)
+                             "namespace": md["namespace"] if isinstance(md.get("namespace"), str) and md["namespace"]
+                             else "default",
                              "file": rel_path, "line": line, "text": text})
     return objs, []
 
@@ -84,6 +86,16 @@ def _has_k8s_expansion(value: str) -> bool:
     return bool(_K8S_EXPANSION.search(value))
 
 
+def _list(value: Any) -> list[Any]:
+    """A list, or [] for anything else where a list belongs (the API server rejects it; A-1)."""
+    return value if isinstance(value, list) else []
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    """A mapping, or {} for anything else where a mapping belongs (A-1)."""
+    return value if isinstance(value, dict) else {}
+
+
 def _sa_identity(ns: str, sa: str) -> str:
     return f"kubernetes:serviceaccount:{ns}/{sa}"
 
@@ -93,25 +105,25 @@ def _pod_spec(kind: str, doc: dict[str, Any]) -> dict[str, Any]:
     if kind == "Pod":
         return spec
     if kind == "CronJob":
-        spec = (spec.get("jobTemplate") or {}).get("spec") or {}
+        spec = _dict(_dict(spec.get("jobTemplate")).get("spec"))
     tmpl = spec.get("template") if isinstance(spec.get("template"), dict) else {}
     return tmpl.get("spec") if isinstance(tmpl.get("spec"), dict) else {}
 
 
 def _rule_scopes(rules: Any, prefix: str) -> list[str]:
     out = []
-    for r in rules or []:
+    for r in seq(rules or []):
         if not isinstance(r, dict):
             continue
-        groups = r.get("apiGroups") or [""]
-        for verb in r.get("verbs") or []:
-            for res in r.get("resources") or []:
+        groups = seq(r.get("apiGroups") or [""])
+        for verb in seq(r.get("verbs") or []):
+            for res in seq(r.get("resources") or []):
                 for g in groups:
                     rname = res if g in ("", None) else (f"{res}.{g}" if g != "*" else f"{res}.*")
-                    names = r.get("resourceNames") or [None]
+                    names = seq(r.get("resourceNames") or [None]) or [None]
                     for n in names:
                         out.append(f"rbac:{prefix}:{verb}:{rname}" + (f"#{n}" if n else ""))
-            for url in r.get("nonResourceURLs") or []:
+            for url in seq(r.get("nonResourceURLs") or []):
                 out.append(f"rbac:{prefix}:{verb}:url:{url}")
     return sorted(set(out))
 
@@ -145,7 +157,7 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
 
     def sa_storage(ns, sa):
         o = sas.get((ns, sa))
-        ann = ((o or {}).get("doc", {}).get("metadata") or {}).get("annotations") or {}
+        ann = _dict(_dict((o or {}).get("doc", {}).get("metadata")).get("annotations"))
         for a, prov in FEDERATION_ANNOTATIONS.items():
             if isinstance(ann.get(a), str) and ann[a].strip():
                 return "federated", prov, ann[a]
@@ -157,7 +169,7 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
         d = o["doc"]
         stype = d.get("type") if isinstance(d.get("type"), str) else "Opaque"
         if stype == SA_TOKEN_TYPE:
-            sa = ((d.get("metadata") or {}).get("annotations") or {}).get("kubernetes.io/service-account.name", name)
+            sa = _dict(_dict(d.get("metadata")).get("annotations")).get("kubernetes.io/service-account.name", name)
             fed, reason = model.federation_context("k8s_secret", "kubernetes", "vault_ref", "token")
             entries.append(model.make_entry(
                 identity=f"kubernetes:sa-token:{ns}/{sa}", component=comp, provider="kubernetes", ctype="token",
@@ -166,13 +178,13 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
             continue
         blocks = [("data", d.get("data")), ("stringData", d.get("stringData"))]
         if o["kind"] == "SealedSecret":
-            blocks = [("encryptedData", (d.get("spec") or {}).get("encryptedData"))]
+            blocks = [("encryptedData", _dict(d.get("spec")).get("encryptedData"))]
         for block, values in blocks:
             if not isinstance(values, dict):
                 continue
-            for key in sorted(values, key=str):
-                key = str(key)
-                v = values[key]
+            for raw_key in sorted(values, key=str):
+                key = str(raw_key)
+                v = values[raw_key]
                 ident, prov, cname = _secret_identity(ns, name, key)
                 present = isinstance(v, (str, int, float)) and str(v).strip() != ""
                 if block == "encryptedData" or not present:
@@ -200,8 +212,8 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
         if not isinstance(data, dict):
             continue
         comp = model.make_component("k8s_secret", name, o["file"], local_id=f"ConfigMap/{ns}/{name}")
-        for key in sorted(data, key=str):
-            key, v = str(key), data[key]
+        for raw_key in sorted(data, key=str):
+            key, v = str(raw_key), data[raw_key]
             if not isinstance(v, str) or not model.literal_is_secret(key, v):
                 continue
             fmt = model.classify_literal(v)
@@ -244,12 +256,14 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
             scopes = [f"role:{rname}"] + ([f"rbac:{prefix}:bound:{rname}"] if cluster else [])
             comp_obj = o
         comp = model.make_component("k8s_rbac", comp_obj["name"], comp_obj["file"], local_id=f"{comp_obj['kind']}/{comp_obj['namespace']}/{comp_obj['name']}")
-        for sub in d.get("subjects") or []:
+        for sub in seq(d.get("subjects") or []):
             if not isinstance(sub, dict) or not isinstance(sub.get("name"), str):
                 continue
             skind = sub.get("kind")
             if skind == "ServiceAccount":
                 sns = sub.get("namespace") or o["namespace"]
+                if not isinstance(sns, str):
+                    continue  # a namespace that is not a string: the API server rejects the binding (A-1)
                 ident, cname = _sa_identity(sns, sub["name"]), f"serviceaccount:{sns}/{sub['name']}"
                 storage = sa_storage(sns, sub["name"])[0]
             elif skind in ("User", "Group"):
@@ -280,7 +294,7 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
         ns = o["namespace"]
         comp = model.make_component("k8s_workload", o["name"], o["file"], local_id=f"{o['kind']}/{ns}/{o['name']}")
         spec = _pod_spec(o["kind"], o["doc"])
-        containers = [c for c in (spec.get("containers") or []) + (spec.get("initContainers") or []) if isinstance(c, dict)]
+        containers = [c for c in _list(spec.get("containers")) + _list(spec.get("initContainers")) if isinstance(c, dict)]
         res = base_res(o) + [{"kind": "image", "value": c["image"]} for c in containers if isinstance(c.get("image"), str)]
         raw: list[dict[str, Any]] = []
 
@@ -292,7 +306,7 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
             if keys is None and (ns, secret) in secrets:
                 sd = secrets[(ns, secret)]["doc"]
                 found: set[str] = set()
-                for block in (sd.get("data"), sd.get("stringData"), (sd.get("spec") or {}).get("encryptedData")):
+                for block in (sd.get("data"), sd.get("stringData"), _dict(sd.get("spec")).get("encryptedData")):
                     if isinstance(block, dict):
                         found |= {str(k) for k in block}
                 keys = sorted(found) or None
@@ -322,20 +336,21 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
             if (ns, sa) not in sas:
                 warnings.append({"file": o["file"], "message": f"{o['kind']}/{o['name']} uses ServiceAccount '{sa}' not defined in the repository"})
         # credential-file env vars that point into a mounted Secret volume (D-065): volume name -> (key, env name)
-        secret_vols = {v["name"]: v["secret"] for v in spec.get("volumes") or []
+        secret_vols = {v["name"]: v["secret"] for v in seq(spec.get("volumes") or [])
                        if isinstance(v, dict) and isinstance(v.get("name"), str) and isinstance(v.get("secret"), dict)}
         key_files: dict[str, tuple[str, str]] = {}
 
         def key_file_in_secret_volume(c: dict[str, Any], path: str) -> tuple[str, str] | None:
-            for m in c.get("volumeMounts") or []:
-                if not isinstance(m, dict) or m.get("name") not in secret_vols or not isinstance(m.get("mountPath"), str):
+            for m in seq(c.get("volumeMounts") or []):
+                if (not isinstance(m, dict) or not isinstance(m.get("name"), str) or m["name"] not in secret_vols
+                        or not isinstance(m.get("mountPath"), str)):
                     continue
                 mp = m["mountPath"].rstrip("/")
                 if isinstance(m.get("subPath"), str) and path == mp:
                     return m["name"], m["subPath"]
                 if path.startswith(mp + "/"):
                     rel = path[len(mp) + 1:]
-                    items = secret_vols[m["name"]].get("items") or []
+                    items = seq(secret_vols[m["name"]].get("items") or [])
                     for it in items:
                         if isinstance(it, dict) and it.get("path") == rel and it.get("key") is not None:
                             return m["name"], str(it["key"])
@@ -344,7 +359,7 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
             return None
 
         for ci, c in enumerate(containers):
-            for env in c.get("env") or []:
+            for env in seq(c.get("env") or []):
                 if not isinstance(env, dict) or not isinstance(env.get("name"), str):
                     continue
                 en = env["name"]
@@ -400,20 +415,20 @@ def build(objects: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dic
                         ctype=ctype, name=f"{cname_c}.{part}", storage="inline", fmt=fmt, resources=res,
                         federation_available=fed, federation_reason=reason,
                         evidence=ev(o, f"-{flag}" if flag else f"{where}:", f"containers[{ci}].{where}[{i}]")))
-            for ef in c.get("envFrom") or []:
+            for ef in seq(c.get("envFrom") or []):
                 if isinstance(ef, dict) and isinstance(ef.get("secretRef"), dict):
                     use_secret(ef["secretRef"].get("name"), None, f"containers[{ci}].envFrom", "secretRef")
-        for vi, vol in enumerate(spec.get("volumes") or []):
+        for vi, vol in enumerate(seq(spec.get("volumes") or [])):
             if isinstance(vol, dict) and isinstance(vol.get("secret"), dict):
-                if vol.get("name") in key_files:
+                if isinstance(vol.get("name"), str) and vol["name"] in key_files:
                     k, en = key_files[vol["name"]]
                     use_secret(vol["secret"].get("secretName"), k, f"volumes[{vi}]", "secretName", en, provider_hint=True)
                     continue
-                items = vol["secret"].get("items") or []
+                items = seq(vol["secret"].get("items") or [])
                 keys = [str(i["key"]) for i in items if isinstance(i, dict) and i.get("key") is not None]
                 for k in keys or [None]:
                     use_secret(vol["secret"].get("secretName"), k, f"volumes[{vi}]", "secretName")
-        for pi, ips in enumerate(spec.get("imagePullSecrets") or []):
+        for pi, ips in enumerate(seq(spec.get("imagePullSecrets") or [])):
             if isinstance(ips, dict) and isinstance(ips.get("name"), str):
                 use_secret(ips["name"], None, f"imagePullSecrets[{pi}]", "imagePullSecrets")
         entries += raw

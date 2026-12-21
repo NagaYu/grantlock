@@ -76,10 +76,20 @@ def strip_jsonc(text: str) -> str:
 
 
 def load_jsonc(text: str) -> Any:
+    """JSON or JSONC. Nesting too deep for the decoder is a ValueError like any other unreadable JSON (A-1)."""
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return json.loads(strip_jsonc(text))
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return json.loads(strip_jsonc(text))
+    except RecursionError:
+        raise ValueError("JSON nested too deeply") from None
+
+
+def seq(value: Any) -> Any:
+    """`value` when it can be iterated as a YAML/JSON sequence (list, string or mapping, as before), else [].
+    A number, boolean or null where a sequence belongs is a value the platform rejects; it is read as absent (A-1)."""
+    return value if isinstance(value, (list, str, dict)) else []
 
 
 def merge_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:

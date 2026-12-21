@@ -6,6 +6,7 @@ class is relevant to. It is not a certification and makes no compliance claim.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any
 
@@ -111,6 +112,16 @@ def build_evidence(inventory: dict[str, Any], lockfile: dict[str, Any], findings
     return ev
 
 
+def _code_cell(s: str) -> str:
+    """A Markdown table cell holding `s` as one code span (A-8): line breaks become spaces, the fence is longer than any
+    run of backticks in `s`, and '|' is escaped as GFM tables require. For a plain path this is `s` in backticks."""
+    s = str(s).replace("\r", " ").replace("\n", " ")
+    longest = max((len(x) for x in re.findall(r"`+", s)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if s.startswith("`") or s.endswith("`") else ""
+    return f"{fence}{pad}{s.replace('|', chr(92) + '|')}{pad}{fence}"
+
+
 def render_markdown(ev: dict[str, Any]) -> str:
     s = ev["inventory_summary"]
     fs = ev["findings_summary"]
@@ -132,7 +143,7 @@ def render_markdown(ev: dict[str, Any]) -> str:
         out += ["| class | severity | change | location | identity | controls |", "|---|---|---|---|---|---|"]
         for f in ev["findings"]:
             loc = f"{f['file']}:{f['line']}" if f["line"] else f["file"]
-            out.append(f"| {f['class']} | {f['severity']} | {f['change']} | `{loc}` | `{f['identity_id']}` | {', '.join(f['controls'])} |")
+            out.append(f"| {f['class']} | {f['severity']} | {f['change']} | {_code_cell(loc)} | {_code_cell(f['identity_id'])} | {', '.join(f['controls'])} |")
         out.append("")
     lh = ev["lock_history"]
     out += ["## Lockfile history", ""]

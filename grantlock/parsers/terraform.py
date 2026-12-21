@@ -295,10 +295,18 @@ def nested_string_pairs(raw: str) -> list[tuple[str, str]]:
     return out
 
 
+def _unescape(s: str) -> str:
+    """An HCL string body with backslash escapes; one JSON cannot decode (`\\q`) is kept as written (A-1)."""
+    try:
+        return json.loads(f'"{s}"')
+    except ValueError:
+        return s
+
+
 def string_list(raw: str) -> list[str]:
     raw = raw.strip()
     if raw.startswith("["):
-        return [json.loads(f'"{s}"') if "\\" in s else s for s in re.findall(r'"((?:[^"\\]|\\.)*)"', raw)]
+        return [_unescape(s) if "\\" in s else s for s in re.findall(r'"((?:[^"\\]|\\.)*)"', raw)]
     v = string_value(raw)
     return [v] if v is not None else []
 
@@ -328,7 +336,7 @@ def _policy_statements_from_text(text: str) -> list[dict[str, Any]]:
         st = [st] if isinstance(st, dict) else st
         if isinstance(st, list):
             return [s for s in st if isinstance(s, dict)]
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: a policy document nested too deeply (A-1)
         pass
     # jsonencode({...}) / templated JSON: per-statement regex over `{ ... }` chunks
     out = []

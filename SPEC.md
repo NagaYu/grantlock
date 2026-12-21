@@ -107,6 +107,8 @@ grantlock.diff(inventory, lockfile, policy)-> findings    (schema: grantlock.fin
 - `change=unchanged`（lock 済み = 人間がレビュー済み）の状態 finding は warning を上限とする（DECISIONS D-010）。
 - 本番判定: environment 名・ホスト名・role 名・component 名に `prod|production|prd|live` トークン、
   `.env.production` 等。判定根拠を findings に残す。`grantlock.policy.json` で上書き可能。
+  上書きの `production_patterns` のうち、指数的な後戻りの型（後方参照、繰り返しの中の繰り返し・選択）は拒む（exit 2。0.3.1、D-078）。
+- 終了コード（全コマンド共通）: 0 = critical なし、1 = critical あり、2 = 使い方・入力の誤り、3 = 内部エラー（判定なし。0.3.1、D-078）。
 
 ## 6. GrantBench
 - dev = planted 80（G1–G8 各 10）+ clean 24 + diff_pair 16 = 120 件。seed 固定・決定的。

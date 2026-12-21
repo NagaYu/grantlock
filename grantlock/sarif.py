@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from . import __version__
 from .diff import TITLES
@@ -31,7 +32,9 @@ def to_sarif(findings: dict[str, Any]) -> dict[str, Any]:
     results = []
     for f in findings["findings"]:
         region = {"startLine": f["line"]} if f["line"] else None
-        phys: dict[str, Any] = {"artifactLocation": {"uri": f["file"], "uriBaseId": "%SRCROOT%"}}
+        # a URI reference: the repository-relative path percent-encoded (RFC 3986; '/' kept), so that '#', '%',
+        # spaces, line breaks and non-ASCII names stay one path (A-8). Unreserved characters are unchanged.
+        phys: dict[str, Any] = {"artifactLocation": {"uri": quote(f["file"], safe="/"), "uriBaseId": "%SRCROOT%"}}
         if region:
             phys["region"] = region
         results.append({

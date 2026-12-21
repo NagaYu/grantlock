@@ -18,6 +18,53 @@ credentials, the compute that uses them).
 > sealed, independently written benchmark (GATE 2) **has not been passed**; the full gate history is
 > below. Not published on PyPI. See [License](#license).
 
+## Changes in v0.3.1
+
+v0.3.1 is v0.3.0 (`2194ab7`) plus fixes to how the scanner handles malformed or hostile input, the
+version 0.3.1, and the tests that cover them (36 more tests; 487 in this repository). The fixes come
+from an adversarial audit of the GitHub Action that bundles this detector; they are recorded in the
+development decision log as D-078 (not published). **Detection rules are unchanged**: on the
+disclosed corpora and on the sealed holdouts v1 to v4, every output is byte-identical to 0.3.0 apart
+from the version string, and every score is the same.
+
+- **Exit code 3: internal error, no verdict.** Every command now exits 0 (no critical finding), 1
+  (critical finding), 2 (usage or input error) or 3 (the detector could not judge this tree; a
+  traceback and an `error: internal error ...` line go to stderr). Before, an unexpected exception
+  exited 1, the same code as a critical finding. Output that fails the detector's own schema is also 3.
+- **Malformed configuration no longer crashes the scan.** A value of a type the platform rejects (a
+  number or string where a list or mapping belongs, an integer key, a name that is a list), and
+  YAML or JSON nested too deeply are read as absent or reported as an unreadable file, as broken YAML
+  already was. A Terraform string with an escape JSON cannot decode (`"\q"`) is kept as written.
+  An empty name is shown as `(empty name)`; a Kubernetes object without a name is not read.
+- **Lock and policy input.** A `grantlock.json` that is not UTF-8 or is nested too deeply, and a
+  `grantlock.policy.json` nested too deeply, exit 2 with a message. The default `grantlock.json`
+  and `grantlock.policy.json` are refused (exit 2) if they are symbolic links, and the lock if it is
+  a directory; a path given with `--lockfile` or `--policy` is read as before. An error in
+  `--previous-lock` names that option.
+- **CODEOWNERS outside the tree.** A CODEOWNERS file whose real path is outside the repository
+  (through a link) is not read; owners are then unknown, as with no CODEOWNERS file.
+- **Production patterns.** A pattern in `production_patterns` that can backtrack exponentially (a
+  back reference, or a repetition containing another repetition or an alternation, such as
+  `(a|aa)+`) is refused with exit 2. The check is conservative: it also refuses some safe patterns
+  such as `[a-z]+(-[a-z]+)*`; write those without the nesting (`[a-z-]+`). A policy that used such
+  a pattern worked in 0.3.0 and exits 2 in 0.3.1.
+- **SARIF and evidence locations.** The SARIF `artifactLocation.uri` is percent-encoded (RFC 3986),
+  so a path with a space, `#`, `%`, `,`, `:` or a line break stays one location. In
+  `grantlock-evidence.md` each location is a code span, so `|` or a backtick in a path no longer
+  breaks the table row.
+- **Version 0.3.1.** `generator.version` in every output reads `0.3.1`. Lockfiles written by
+  earlier versions remain readable. Upgrading from 0.3.0 is expected to report nothing new, except
+  where CODEOWNERS was a link out of the repository: owners are then unknown, which can report G4.
+- **`SPEC.md`** gains the exit codes and the pattern rule (two lines); the corpora and the scoring
+  harness are unchanged.
+
+Limits that remain: a name longer than 512 characters still fails the output schema (exit 3 rather
+than truncating it, since truncation could merge two identities); patterns that backtrack
+polynomially (`.*a.*a.*`) are not refused; and with a dependency missing (`jsonschema`, PyYAML) the
+import fails before the CLI starts, so that case still exits 1 with a traceback.
+
+**This does not change the gate record. GATE 2 is still FAIL.**
+
 ## Changes in v0.3.0
 
 v0.3.0 is v0.2.0 (`f275b23`) plus eight changes to detection rules in `grantlock/`, the version
@@ -149,7 +196,7 @@ Requires Python ≥ 3.10 (dependencies: PyYAML, jsonschema). Install from a chec
 pip install -e .
 grantlock lock                      # writes grantlock.json — review it and commit it
 # ... change an MCP config, a workflow, a manifest ...
-grantlock check                     # exit 1 on a critical finding, 0 otherwise, 2 on bad input
+grantlock check                     # exit 1 on a critical finding, 0 otherwise, 2 on bad input, 3 on an internal error
 grantlock check --format sarif --output grantlock.sarif
 grantlock evidence --output-dir evidence/ [--previous-lock prev-grantlock.json]
 grantlock scan                      # print the identity inventory as JSON
@@ -175,7 +222,8 @@ and SOC 2 CC6.1 / CC6.6; it is not a compliance attestation.
 
 "Production" is a deterministic naming heuristic (environment names, hosts, roles, components matching
 `prod|production|prd|live`); the evidence is included in every finding. Severities and patterns can be
-overridden in `grantlock.policy.json`.
+overridden in `grantlock.policy.json` (a pattern that can backtrack exponentially is refused; see
+"Changes in v0.3.1").
 
 ## GrantBench results
 
@@ -259,7 +307,8 @@ addressed in v0.3.0. What remains known:
 - A lowercase value with a dot or a port under a credential-like name is treated as a
   configuration value, not a secret (D-062).
 - Helm templates and other manifests that are not valid YAML are not read.
-- The false-positive rate on real repositories has not been measured for 0.3.0.
+- The false-positive rate on real repositories has not been measured for 0.3.0 or 0.3.1 (0.3.1
+  does not change detection rules).
 
 ## Repository layout
 

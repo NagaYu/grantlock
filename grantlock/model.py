@@ -515,9 +515,14 @@ def lifespan_for(storage: str, ctype: str, name: str | None = None) -> str:
     return "long_lived"
 
 
+EMPTY_NAME = "(empty name)"
+
+
 def make_component(kind: str, name: str, file: str, local_id: str | None = None) -> dict[str, str]:
     cid = f"{kind}:{file}#{local_id if local_id is not None else name}"
-    return {"id": cid, "kind": kind, "name": name, "file": file}
+    # an empty name (a YAML/JSON key "") is a configuration the platform rejects; it is shown as EMPTY_NAME instead of
+    # making the inventory fail its own schema (Action audit A-6). Non-empty names are unchanged.
+    return {"id": cid, "kind": kind, "name": name or EMPTY_NAME, "file": file}
 
 
 def make_entry(
@@ -546,7 +551,7 @@ def make_entry(
         "credential": {
             "provider": provider,
             "type": ctype,
-            "name": canonical_name(name),
+            "name": canonical_name(name) or EMPTY_NAME,  # A-6, as make_component
             "storage": storage,
             "format": fmt,
         },
@@ -565,7 +570,8 @@ def make_entry(
 
 
 def sort_resources(resources: Iterable[dict[str, str]]) -> list[dict[str, str]]:
-    uniq = {(r["kind"], r["value"]) for r in resources}
+    # an empty value (an empty trigger, branch, image, namespace...) names nothing and is not recorded (A-6)
+    uniq = {(r["kind"], r["value"]) for r in resources if r["value"] != ""}
     return [{"kind": k, "value": v} for k, v in sorted(uniq)]
 
 

@@ -73,7 +73,7 @@ def _package_resources(command: str, args: list[str]) -> list[dict[str, str]]:
         if cmd == "pipx" and rest[:1] == ["run"]:
             rest = rest[1:]
         for a in rest:
-            if a.startswith("-"):
+            if not a or a.startswith("-"):
                 continue
             res.append({"kind": "package", "value": a})
             break
@@ -83,7 +83,7 @@ def _package_resources(command: str, args: list[str]) -> list[dict[str, str]]:
             if a in _DOCKER_VALUE_FLAGS:
                 next(it, None)
                 continue
-            if a.startswith("-"):
+            if not a or a.startswith("-"):
                 continue
             res.append({"kind": "image", "value": a})
             break

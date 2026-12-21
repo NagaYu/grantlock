@@ -49,18 +49,30 @@ def _load_declared_owners(root: Path) -> dict[str, list[str]]:
     p = root / POLICY_FILE
     if not p.is_file():
         return {}
+    if p.is_symlink():
+        return {}  # A-9: never read through a link (check refuses the linked policy itself)
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     d = doc.get("declared_owners") if isinstance(doc, dict) else None
     return {k: list(v) for k, v in d.items() if isinstance(v, list) and v} if isinstance(d, dict) else {}
 
 
+def _inside(root: Path, p: Path) -> bool:
+    real_root = os.path.realpath(root)
+    try:
+        return os.path.commonpath([real_root, os.path.realpath(p)]) == real_root
+    except ValueError:  # different drives (Windows)
+        return False
+
+
 def _codeowners(root: Path) -> list[owners.Rule]:
     for loc in owners.CODEOWNERS_LOCATIONS:
         p = root / loc
-        if p.is_file() and not p.is_symlink():
+        # A-9: the file itself is not a link and its real path is inside the tree (a linked parent directory
+        # such as docs/ -> elsewhere is not followed out of the tree)
+        if p.is_file() and not p.is_symlink() and _inside(root, p):
             return owners.parse_codeowners(p.read_text(encoding="utf-8", errors="replace"), loc)
     return []
 

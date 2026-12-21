@@ -14,7 +14,7 @@ from typing import Any, Iterator
 import yaml
 
 from .. import model
-from .common import LineFinder, merge_entries
+from .common import LineFinder, merge_entries, seq
 
 KIND = "gha_workflow"
 _MISSING = object()
@@ -67,7 +67,7 @@ def normalize_permissions(perms: Any) -> tuple[list[str], str, bool]:
                 for s in model.GHA_SCOPES], "write-all", True
     if isinstance(perms, dict):
         out = []
-        for k in sorted(perms):
+        for k in sorted(perms, key=str):
             lvl = str(perms[k]).strip().lower()
             if lvl not in model.GHA_LEVELS:
                 continue
@@ -120,17 +120,21 @@ def _role_scope(provider: str, subject: str) -> list[str]:
 
 def _triggers(on: Any) -> list[dict[str, str]]:
     res: list[dict[str, str]] = []
+    # an empty name is no trigger or branch (the platform rejects it); it is not recorded (A-6)
     if isinstance(on, str):
-        res.append({"kind": "trigger", "value": on})
+        if on:
+            res.append({"kind": "trigger", "value": on})
     elif isinstance(on, list):
-        res += [{"kind": "trigger", "value": str(x)} for x in on]
+        res += [{"kind": "trigger", "value": str(x)} for x in on if str(x)]
     elif isinstance(on, dict):
         for ev in on:
-            res.append({"kind": "trigger", "value": str(ev)})
+            if str(ev):
+                res.append({"kind": "trigger", "value": str(ev)})
             spec = on[ev]
             if isinstance(spec, dict):
-                for b in spec.get("branches", []) or []:
-                    res.append({"kind": "branch", "value": str(b)})
+                for b in seq(spec.get("branches", []) or []):
+                    if str(b):
+                        res.append({"kind": "branch", "value": str(b)})
     return res
 
 
@@ -168,7 +172,7 @@ def parse_workflow(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list
     warnings: list[dict[str, str]] = []
     try:
         doc = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         mark = getattr(exc, "problem_mark", None)
         return [], [{"file": rel_path, "message": f"invalid YAML near line {mark.line + 1 if mark else '?'}"}]
     if not isinstance(doc, dict):

@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 
 from .. import model
-from .common import LineFinder, argv_secret_literals, merge_entries, split_command
+from .common import LineFinder, argv_secret_literals, merge_entries, seq, split_command
 
 KIND = "compose_service"
 _FILE_RE = re.compile(r"^(docker-)?compose(\.[A-Za-z0-9_.-]+)?\.ya?ml$")
@@ -83,7 +83,7 @@ def _pairs(obj: Any) -> list[tuple[str, Any]]:
 def parse_compose(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     try:
         doc = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         mark = getattr(exc, "problem_mark", None)
         return [], [{"file": rel_path, "message": f"invalid YAML near line {mark.line + 1 if mark else '?'}"}]
     if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict):
@@ -195,7 +195,7 @@ def parse_compose(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[
         env_files = s.get("env_file")
         if isinstance(env_files, (str, dict)):
             env_files = [env_files]
-        for i, ef in enumerate(env_files or []):
+        for i, ef in enumerate(seq(env_files or [])):
             path = ef.get("path") if isinstance(ef, dict) else ef
             if not isinstance(path, str) or not path.strip():
                 continue
@@ -204,9 +204,9 @@ def parse_compose(rel_path: str, text: str) -> tuple[list[dict[str, Any]], list[
                 identity=f"local:env_file:{norm}", provider="local", ctype="unknown")
 
         # secrets: service references resolved against top-level definitions
-        for i, ref in enumerate(s.get("secrets") or []):
+        for i, ref in enumerate(seq(s.get("secrets") or [])):
             name = ref.get("source") if isinstance(ref, dict) else ref
-            if not isinstance(name, str):
+            if not isinstance(name, str) or not name:
                 continue
             definition = top_secrets.get(name) if isinstance(top_secrets.get(name), dict) else {}
             if isinstance(definition.get("environment"), str):

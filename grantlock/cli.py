@@ -5,7 +5,9 @@
     grantlock check [--repo DIR] [--lockfile FILE] [--policy FILE] [--format text|json|sarif] [--output FILE]
     grantlock evidence [--repo DIR] [--lockfile FILE] [--policy FILE] [--previous-lock FILE] --output-dir DIR
 
-check exit codes: 0 = no critical finding, 1 = critical finding, 2 = usage/input error.
+check exit codes: 0 = no critical finding, 1 = critical finding, 2 = usage/input error,
+3 = internal error: the detector could not judge this tree (no verdict was printed). Every command uses 2 and 3 the
+same way. 3 is printed with a traceback and an `error: internal error ...` line on stderr (A-2).
 check never writes grantlock.json.
 """
 
@@ -15,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import traceback
 from typing import Any
 
 from . import __version__, lockfile, policy as policy_mod
@@ -125,6 +128,9 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+EXIT_INTERNAL = 3
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -132,9 +138,17 @@ def main(argv: list[str] | None = None) -> int:
     except MissingLockfile as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    except (lockfile.LockfileError, policy_mod.PolicyError, SchemaError, NotADirectoryError) as exc:
+    except (lockfile.LockfileError, policy_mod.PolicyError, NotADirectoryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except SchemaError as exc:
+        # the detector's own output failed its schema: not the user's input, a verdict the detector cannot give (A-6)
+        print(f"error: internal error: {exc}", file=sys.stderr)
+        return EXIT_INTERNAL
+    except Exception as exc:  # noqa: BLE001  (A-2: a crash must not exit 1, which means "critical finding")
+        traceback.print_exc(file=sys.stderr)
+        print(f"error: internal error ({type(exc).__name__}): {exc}"[:2000], file=sys.stderr)
+        return EXIT_INTERNAL
 
 
 if __name__ == "__main__":
